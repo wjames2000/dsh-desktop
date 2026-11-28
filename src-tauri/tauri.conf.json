@@ -44,6 +44,9 @@
       "../bundle/dsh": "dsh",
       "../bundle/profile": "profile",
       "../bundle/npm": "npm"
+    },
+    "macOS": {
+      "signingIdentity": "-"
     }
   },
   "plugins": {
