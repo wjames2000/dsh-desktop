@@ -1,9 +1,9 @@
 {
   "name": "dsh",
-  "version": "1.0.0",
+  "version": "0.2.2-rc.5",
   "private": true,
   "type": "commonjs",
   "dependencies": {
-    "@deepseek-ai/dsh": "0.2.1-rc.2"
+    "@deepseek-ai/dsh": "0.2.2-rc.5"
   }
 }

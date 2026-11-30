@@ -13,7 +13,7 @@ NODE_VERSION="${NODE_VERSION:-24.15.0}"
 # dsh 包版本。默认值固化在 bundle/dsh-lock/ 的 package.json + package-lock.json 中；
 # 若通过 DSH_VERSION 覆盖为其他版本，脚本会退化为 npm install 并更新 bundle/dsh 内的 lockfile
 # （bundle/dsh-lock/ 是 tracked 的固化版本，升级时需同步更新并重新生成 lockfile）
-DSH_VERSION="${DSH_VERSION:-0.2.1-rc.2}"
+DSH_VERSION="${DSH_VERSION:-0.2.2-rc.5}"
 # npm 缓存默认放 bundle 下（~/.npm 可能是 root 所有或不可写），可用 NPM_CACHE 覆盖
 NPM_CACHE="${NPM_CACHE:-$BUNDLE/.npm-cache}"
 # 默认用 npmmirror HTTPS（用户 ~/.npmrc 里的 registry.npm.taobao.org 是废弃的 HTTP 地址，
@@ -113,6 +113,9 @@ fi
 # 2. 安装 dsh 包及依赖（npm ci 用固化的 lockfile，快速且可复现；版本被覆盖时才退化为 npm install）
 mkdir -p "$BUNDLE/dsh"
 cp "$ROOT/bundle/dsh-lock/package.json" "$ROOT/bundle/dsh-lock/package-lock.json" "$BUNDLE/dsh/"
+# 包装 package.json 的 version 与内置内核保持一致：设置页「运行时」与启动日志都读它
+# （历史上它被写死成 1.0.0，导致界面显示的内核版本与真实版本不符）。
+node -e "const fs=require('fs');const p=process.argv[1];const v=process.argv[2];const d=JSON.parse(fs.readFileSync(p,'utf8'));d.version=v;fs.writeFileSync(p,JSON.stringify(d,null,2)+'\n')" "$BUNDLE/dsh/package.json" "$DSH_VERSION"
 cd "$BUNDLE/dsh"
 PINNED_DSH="$(node -p "require('./package.json').dependencies['@deepseek-ai/dsh']" 2>/dev/null || true)"
 if [ "$PINNED_DSH" != "$DSH_VERSION" ]; then
