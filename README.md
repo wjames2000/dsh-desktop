@@ -10,6 +10,7 @@
 - 应用设置页：工作目录、数据目录（DSH_HOME）、服务端口、开机自启、关闭行为、更新检查
 - 自动更新：Tauri updater（需配置内网更新服务器后启用）
 - 内置 profile：开箱即用，含插件市场（dsh-plugin-market）
+- 启动自愈：启动前清理上次残留的 sidecar 进程（应用被强杀时不会触发退出钩子）；启动失败时设置页展示日志末尾，便于定位端口冲突/插件加载失败
 
 ## 构建
 
@@ -46,6 +47,8 @@
 - 默认使用 `~/.dsh`（DSH_HOME），与浏览器里使用的 DSH 数据互通
 - 可在设置页更改数据目录（下次启动生效）
 - 工作目录未配置时默认用家目录兜底，可在设置页更改（下次启动生效）
+- sidecar 日志：macOS `~/Library/Logs/dsh-desktop/sidecar.log`（其它平台在数据目录 `logs/` 下），超过 5MB 轮转为 `sidecar.log.1`
+- 残留进程记录：`<data_dir>/dsh-desktop/sidecar.pid`（启动时据此校验并回收孤儿 sidecar，校验命令行含 `lib/bin.js`，不会误杀复用 pid 的无关进程）
 
 ## 内置 dsh 版本与认证
 
@@ -74,6 +77,14 @@
 - **npm 缓存**：写到更新根目录下（`.npm-cache`），不依赖 `~/.npm` 写权限
 - 设置页"dsh 运行时"显示当前实际使用的版本（内置 / 自动更新）
 
+### 启动与故障排查
+
+启动序列（后台线程，设置页实时显示进度与已用秒数）：清理残留 sidecar → 检查/安装 dsh 更新 → 选空闲端口 → 启动 sidecar → 等待就绪（上限 120 秒）→ 认证引导 → 主窗口切到 DSH。
+
+- **首次启动较慢**：要初始化 profile 并加载全部插件，实测 20–60 秒，设置页超过 30 秒会提示
+- **一直停在设置页**：先看"启动日志"里的最后几行；常见原因是端口被占用（`EADDRINUSE`）或插件初始化失败
+- 日志也会以 `[  12.34s]` 的相对时间前缀写入文件，方便把失败对齐到启动阶段
+
 ### 构建机注意
 
 若 macOS 上 `clang` 报 `libxcodebuildLoader.dylib` 符号错误（Xcode 与系统版本不匹配），可临时用 Command Line Tools 构建：
@@ -92,4 +103,4 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk
 - Windows/Linux 需在对应系统上构建（native 模块按平台编译）
 - 数据目录与工作目录更改后需重启应用生效
 - dmg 打包需要图形环境（headless CI 下会失败，.app 仍可用）
-- 更新源未配置时（endpoints 为空），"检查更新"会提示"检查失败: Updater does not have any endpoints set."（无网络请求）
+- 更新源未配置时（endpoints 为空），"检查更新"会提示"桌面应用更新源未配置（当前为内置版本）…"（无网络请求）；dsh 内核仍会在启动时自动更新

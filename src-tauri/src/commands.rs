@@ -1,6 +1,6 @@
 use crate::{config::AppConfig, AppState};
 use std::time::Duration;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, State};
 
 #[tauri::command]
 pub fn get_config(state: State<AppState>) -> AppConfig {
@@ -62,6 +62,24 @@ pub fn get_runtime_info(state: State<AppState>) -> serde_json::Value {
         "runtime_version": used_version,
         "runtime_dir": used.to_string_lossy(),
         "from_update": is_updated,
+    })
+}
+
+/// sidecar 日志（设置页展示）：优先取内存尾部；应用刚启动、内存里还没有内容时
+/// 回退读日志文件的末尾。返回日志文件路径，便于用户自行查看完整日志。
+#[tauri::command]
+pub fn get_sidecar_log(state: State<AppState>, lines: Option<usize>) -> serde_json::Value {
+    let limit = lines.unwrap_or(80).clamp(1, 500);
+    let mut tail = {
+        let sm = state.sidecar.lock().unwrap();
+        sm.tail_log(limit)
+    };
+    if tail.is_empty() {
+        tail = crate::sidecar::read_log_tail(limit);
+    }
+    serde_json::json!({
+        "path": crate::sidecar::log_file_path().to_string_lossy(),
+        "lines": tail,
     })
 }
 

@@ -1,7 +1,9 @@
-use std::io::Read;
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -106,23 +108,271 @@ pub fn profile_dir() -> PathBuf {
     resource_dir().join("profile")
 }
 
+// ---------------------------------------------------------------------------
+// 日志与残留进程清理
+//
+// 背景：应用被强杀、覆盖安装或崩溃时，Tauri 的 RunEvent::Exit 不会触发，
+// sidecar 会变成孤儿进程继续占用端口。下次启动时 find_free_port 选了新端口，
+// 但旧进程仍持有旧端口，且新 sidecar 若命中旧端口会 EADDRINUSE 直接退出，
+// 表现为「一直停在设置页」。这里用 pid 文件在启动时清理上一次的残留进程，
+// 并把 sidecar 的 stdout/stderr 落到日志文件，启动失败时设置页可展示末尾几行。
+// ---------------------------------------------------------------------------
+
+/// 应用数据根目录（与 dsh 自动更新的运行时目录同级）。
+pub fn data_root() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("dsh-desktop")
+}
+
+/// 日志目录：macOS 用 ~/Library/Logs/dsh-desktop，其它平台放数据目录下。
+pub fn log_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        dirs::home_dir()
+            .unwrap_or_default()
+            .join("Library")
+            .join("Logs")
+            .join("dsh-desktop")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        data_root().join("logs")
+    }
+}
+
+pub fn log_file_path() -> PathBuf {
+    log_dir().join("sidecar.log")
+}
+
+fn pid_file_path() -> PathBuf {
+    data_root().join("sidecar.pid")
+}
+
+/// 可读的本地时间戳（日志分段标题用）。避免为了一个时间串引入日期库。
+fn now_string() -> String {
+    #[cfg(unix)]
+    {
+        if let Ok(out) = Command::new("date").arg("+%Y-%m-%d %H:%M:%S %z").output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("epoch {secs}")
+}
+
+/// sidecar 日志：同时写入文件与内存环形缓冲（设置页展示末尾 N 行）。
+#[derive(Clone)]
+struct Logger {
+    file: Option<Arc<Mutex<File>>>,
+    tail: Arc<Mutex<VecDeque<String>>>,
+    start: Instant,
+}
+
+impl Logger {
+    fn new() -> Self {
+        Self {
+            file: None,
+            tail: Arc::new(Mutex::new(VecDeque::with_capacity(400))),
+            start: Instant::now(),
+        }
+    }
+
+    /// 打开日志文件；超过 5MB 先轮转成 sidecar.log.1，避免无限增长。
+    fn attach_file(&mut self) {
+        let dir = log_dir();
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let path = log_file_path();
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() > 5 * 1024 * 1024 {
+                let rotated = dir.join("sidecar.log.1");
+                let _ = std::fs::remove_file(&rotated);
+                let _ = std::fs::rename(&path, &rotated);
+            }
+        }
+        if let Ok(f) = OpenOptions::new().create(true).append(true).open(&path) {
+            self.file = Some(Arc::new(Mutex::new(f)));
+        }
+    }
+
+    fn line(&self, raw: &str) {
+        // 单行过长（例如 JSON 日志）会撑爆内存缓冲，截断保留前 600 字符。
+        let trimmed = if raw.chars().count() > 600 {
+            let mut s: String = raw.chars().take(600).collect();
+            s.push('…');
+            s
+        } else {
+            raw.to_string()
+        };
+        let line = format!("[{:7.2}s] {}", self.start.elapsed().as_secs_f64(), trimmed);
+        if let Ok(mut t) = self.tail.lock() {
+            t.push_back(line.clone());
+            while t.len() > 400 {
+                t.pop_front();
+            }
+        }
+        if let Some(file) = &self.file {
+            if let Ok(mut f) = file.lock() {
+                let _ = writeln!(f, "{line}");
+                let _ = f.flush();
+            }
+        }
+    }
+
+    fn tail(&self, n: usize) -> Vec<String> {
+        self.tail
+            .lock()
+            .map(|t| t.iter().rev().take(n).rev().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// 读取日志文件末尾 n 行（应用刚启动、内存缓冲还是空的时候用）。
+pub fn read_log_tail(n: usize) -> Vec<String> {
+    let text = match std::fs::read_to_string(log_file_path()) {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let mut lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
+    if lines.len() > n {
+        lines = lines.split_off(lines.len() - n);
+    }
+    lines
+}
+
+/// 追加一行到 sidecar 日志文件。用于启动阶段（更新检查、残留清理）与失败信息，
+/// 这些发生在 Logger 实例挂上文件之前，单独写一条，保证日志能完整还原启动过程。
+pub fn append_log(line: &str) {
+    let dir = log_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = log_file_path();
+    // 同一事件可能既由清理逻辑记录、又由启动进度事件记录，连续重复行只留一条
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Some(last) = text.lines().last() {
+            if last.ends_with(line) {
+                return;
+            }
+        }
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "[{}] {line}", now_string());
+        let _ = f.flush();
+    }
+}
+
+/// 进程是否存活
+fn process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+            .unwrap_or(false)
+    }
+}
+
+/// 校验 pid 对应的进程确实是 dsh sidecar（防止 pid 复用误杀无关进程）。
+fn process_is_sidecar(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let out = match Command::new("ps").args(["-p", &pid.to_string(), "-o", "command="]).output() {
+            Ok(o) => o,
+            Err(_) => return false,
+        };
+        let cmd = String::from_utf8_lossy(&out.stdout).replace('\\', "/");
+        cmd.contains("lib/bin.js") && cmd.contains("dsh")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = match Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+        {
+            Ok(o) => o,
+            Err(_) => return false,
+        };
+        String::from_utf8_lossy(&out.stdout).to_lowercase().contains("node.exe")
+    }
+}
+
+/// 清理上一次运行残留的 sidecar（pid 文件 + 进程校验 + 进程树 kill）。
+/// 返回清理说明（供启动进度显示）；没有残留时返回 None。
+/// 必须在选择端口之前调用，否则残留进程可能恰好占着目标端口。
+pub fn cleanup_stale_sidecar() -> Option<String> {
+    let path = pid_file_path();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => return None,
+    };
+    let pid: u32 = match text.trim().parse() {
+        Ok(p) => p,
+        Err(_) => {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+    };
+    let alive = process_alive(pid);
+    // 先删 pid 文件：无论后续 kill 是否成功，都不该让坏记录一再触发清理
+    let _ = std::fs::remove_file(&path);
+    if !alive || !process_is_sidecar(pid) {
+        return None;
+    }
+    let _ = kill_tree(pid);
+    // 等进程真正退出（最多 3 秒），避免端口仍在 TIME_WAIT/被持有
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && process_alive(pid) {
+        thread::sleep(Duration::from_millis(100));
+    }
+    Some({
+        let msg = format!("已清理上次残留的 DSH 服务进程（PID {pid}）");
+        append_log(&msg);
+        msg
+    })
+}
+
 pub struct SidecarManager {
     child: Option<Child>,
-    log_rx: Receiver<String>,
+    /// sidecar 日志（文件 + 内存尾部）
+    logger: Logger,
     /// 从 dsh stdout 的 URL 行（`dsh web: http://...`）解析出的认证 URL。
     /// dsh >= 0.1.2 的 URL 携带进程级 token（`?token=`），WebView 需导航到它
     /// 才能完成 cookie 交换；0.1.1 的 URL 无 token，同样可用本槽传递。
-    auth_url: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    auth_url: Arc<Mutex<Option<String>>>,
 }
 
 impl SidecarManager {
     pub fn new() -> Self {
-        // 日志管道占位：接收端保留给任务 8（设置页日志展示）接线，本任务仅编译占位
         Self {
             child: None,
-            log_rx: mpsc::channel().1,
-            auth_url: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            logger: Logger::new(),
+            auth_url: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// 最近的 sidecar 日志行（设置页展示用）。
+    pub fn tail_log(&self, n: usize) -> Vec<String> {
+        self.logger.tail(n)
     }
 
     /// 启动 dsh web sidecar。
@@ -191,14 +441,33 @@ impl SidecarManager {
 
         let mut child = cmd.spawn().map_err(|e| format!("启动 dsh 失败: {e}"))?;
 
+        // 日志：文件 + 内存尾部。每次启动写一段分隔标题，便于把启动失败对齐到时间线。
+        self.logger.attach_file();
+        self.logger
+            .line(&format!("===== {} 启动 DSH 服务 =====", now_string()));
+        self.logger.line(&format!("node: {}", node.display()));
+        self.logger.line(&format!("dsh: {}", dsh.display()));
+        self.logger.line(&format!("cwd: {workspace}"));
+        self.logger
+            .line(&format!("DSH_HOME: {}", data_dir.unwrap_or("(默认 ~/.dsh)")));
+        self.logger.line(&format!("port: {port}"));
+        self.logger.line(&format!("PID: {}", child.id()));
+
+        // pid 文件：应用被强杀/覆盖安装后 RunEvent::Exit 不触发，sidecar 会成为孤儿，
+        // 下次启动由 cleanup_stale_sidecar 据此回收。
+        if let Some(parent) = pid_file_path().parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(pid_file_path(), child.id().to_string());
+
         // stdout：逐行读取。dsh 会打印 `dsh web: http://127.0.0.1:PORT/?token=...` 的 URL 行，
         // 解析其中的认证 URL 存入 auth_url 槽（供 wait_ready / authenticated_url 使用）；
-        // 同时持续排空管道，防止子进程写满 stdout 缓冲阻塞。
+        // 同时持续排空管道并落日志，防止子进程写满 stdout 缓冲阻塞。
         let auth_url_slot = self.auth_url.clone();
-        if let Some(mut out) = child.stdout.take() {
+        let out_log = self.logger.clone();
+        if let Some(out) = child.stdout.take() {
             thread::spawn(move || {
-                use std::io::BufRead;
-                let reader = std::io::BufReader::new(&mut out);
+                let reader = BufReader::new(out);
                 for line in reader.lines().map_while(Result::ok) {
                     if let Some(url) = extract_auth_url(&line) {
                         if let Ok(mut slot) = auth_url_slot.lock() {
@@ -206,21 +475,20 @@ impl SidecarManager {
                                 *slot = Some(url);
                             }
                         }
+                        out_log.line("dsh web URL 已就绪");
                     }
+                    out_log.line(&line);
                 }
+                out_log.line("stdout 已关闭（sidecar 退出？）");
             });
         }
-        // 与 stdout 相同模式：持续排空 stderr，防止 Node 警告/错误日志
-        // 写满管道缓冲（macOS 16KB / Linux 64KB）导致子进程 write(2) 永久阻塞。
-        if let Some(mut err) = child.stderr.take() {
-            let tx = mpsc::channel().0;
+        // stderr 同样逐行落日志：dsh 的插件错误、端口冲突（EADDRINUSE）都在这里。
+        let err_log = self.logger.clone();
+        if let Some(err) = child.stderr.take() {
             thread::spawn(move || {
-                let mut buf = [0u8; 4096];
-                loop {
-                    match err.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => { let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string()); }
-                    }
+                let reader = BufReader::new(err);
+                for line in reader.lines().map_while(Result::ok) {
+                    err_log.line(&format!("[stderr] {line}"));
                 }
             });
         }
@@ -274,6 +542,13 @@ impl SidecarManager {
         if let Some(child) = self.child.take() {
             let pid = child.id();
             let _ = kill_tree(pid);
+            // 只删属于自己的 pid 记录：若另一个实例已写入新 pid，不能误删
+            if let Ok(text) = std::fs::read_to_string(pid_file_path()) {
+                if text.trim() == pid.to_string() {
+                    let _ = std::fs::remove_file(pid_file_path());
+                }
+            }
+            self.logger.line("已停止 DSH 服务");
             let mut child = child;
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
@@ -462,6 +737,41 @@ mod tests {
     fn extract_auth_url_trims_leading_whitespace() {
         let line = "   dsh web: http://127.0.0.1:3080";
         assert_eq!(extract_auth_url(line), Some("http://127.0.0.1:3080".to_string()));
+    }
+
+    #[test]
+    fn logger_keeps_bounded_tail() {
+        let logger = Logger::new();
+        for i in 0..450 {
+            logger.line(&format!("line {i}"));
+        }
+        let tail = logger.tail(5);
+        assert_eq!(tail.len(), 5, "尾部条数应被请求量限制");
+        assert!(tail.last().unwrap().ends_with("line 449"));
+        assert_eq!(logger.tail(1000).len(), 400, "内存缓冲上限 400 行");
+    }
+
+    #[test]
+    fn logger_truncates_long_lines() {
+        let logger = Logger::new();
+        logger.line(&"x".repeat(3000));
+        let tail = logger.tail(1);
+        assert_eq!(tail.len(), 1);
+        assert!(tail[0].chars().count() < 700, "超长行应被截断，实际 {}", tail[0].chars().count());
+    }
+
+    #[test]
+    fn logger_lines_carry_elapsed_prefix() {
+        let logger = Logger::new();
+        logger.line("hello");
+        let tail = logger.tail(1);
+        assert!(tail[0].starts_with('[') && tail[0].ends_with("hello"), "{}", tail[0]);
+    }
+
+    #[test]
+    fn log_paths_are_under_expected_roots() {
+        assert!(log_file_path().to_string_lossy().ends_with("sidecar.log"));
+        assert!(data_root().to_string_lossy().contains("dsh-desktop"));
     }
 }
 

@@ -22,6 +22,7 @@
     "allow-restart-service",
     "allow-quit-app",
     "allow-check-for-updates",
-    "allow-get-runtime-info"
+    "allow-get-runtime-info",
+    "allow-get-sidecar-log"
   ]
 }

@@ -5,15 +5,59 @@ const { listen } = window.__TAURI__.event;
 
 let currentConfig = null;
 
-// 启动进度：后端 boot-sequence 通过 boot-progress / boot-error 事件推送
-function setBootStatus(text, isError) {
+// 启动进度：后端 boot-sequence 通过 boot-progress / boot-error 事件推送。
+// 首次启动要初始化 profile、加载 6+ 插件，实测 20–60 秒，因此附加已用秒数，
+// 超过 30 秒给一句解释，避免用户以为卡死。
+let bootBase = '正在准备…';
+let bootIsError = false;
+let bootStartedAt = null;
+let bootTicker = null;
+
+function paintBootStatus() {
   const el = document.getElementById('boot-status');
   if (!el) return;
+  let text = bootBase;
+  if (!bootIsError && bootStartedAt) {
+    const secs = Math.floor((Date.now() - bootStartedAt) / 1000);
+    text += `（已用 ${secs} 秒）`;
+    if (secs >= 30) text += '，首次启动需要加载插件，可能需要 1 分钟以上，请稍候';
+  }
   el.textContent = text;
-  el.classList.toggle('error', !!isError);
+  el.classList.toggle('error', bootIsError);
 }
+
+function setBootStatus(text, isError) {
+  bootBase = String(text);
+  bootIsError = !!isError;
+  if (!bootStartedAt) bootStartedAt = Date.now();
+  if (bootIsError) {
+    if (bootTicker) { clearInterval(bootTicker); bootTicker = null; }
+    // 启动失败时自动拉取 sidecar 最近日志：端口冲突等根因只在日志里
+    refreshSidecarLog();
+  } else if (!bootTicker) {
+    bootTicker = setInterval(paintBootStatus, 1000);
+  }
+  paintBootStatus();
+}
+
 listen('boot-progress', (event) => setBootStatus(String(event.payload)));
 listen('boot-error', (event) => setBootStatus(String(event.payload), true));
+
+// sidecar 日志（设置页展示）：路径 + 末尾 N 行
+async function refreshSidecarLog() {
+  const pre = document.getElementById('sidecar-log');
+  const pathEl = document.getElementById('log-path');
+  if (!pre) return;
+  try {
+    const info = await invoke('get_sidecar_log', { lines: 80 });
+    if (pathEl) pathEl.textContent = info.path ? `日志文件：${info.path}` : '';
+    const lines = info.lines || [];
+    pre.textContent = lines.length ? lines.join('\n') : '（暂无日志）';
+    pre.scrollTop = pre.scrollHeight;
+  } catch (e) {
+    pre.textContent = '读取日志失败: ' + e;
+  }
+}
 
 // 运行时信息：显示当前使用的 dsh 版本（内置 or 自动更新）
 async function refreshRuntimeInfo() {
@@ -123,6 +167,8 @@ document.getElementById('restart-service').addEventListener('click', async () =>
   }
 });
 
+document.getElementById('refresh-log').addEventListener('click', refreshSidecarLog);
+
 document.getElementById('quit-app').addEventListener('click', async () => {
   try {
     await invoke('quit_app');
@@ -133,3 +179,4 @@ document.getElementById('quit-app').addEventListener('click', async () => {
 
 refresh();
 refreshRuntimeInfo();
+refreshSidecarLog();

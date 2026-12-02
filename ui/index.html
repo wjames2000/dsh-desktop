@@ -66,6 +66,14 @@
     <button id="quit-app" class="danger">退出应用</button>
   </section>
 
+  <section>
+    <h2>启动日志</h2>
+    <button id="refresh-log">刷新日志</button>
+    <p id="log-path" class="hint"></p>
+    <pre id="sidecar-log" class="log">（暂无日志）</pre>
+    <p class="hint">启动失败时这里会显示 sidecar 的最近输出（端口冲突、插件加载失败等）</p>
+  </section>
+
   <p id="save-status" class="save-status"></p>
   <script src="app.js"></script>
 </body>

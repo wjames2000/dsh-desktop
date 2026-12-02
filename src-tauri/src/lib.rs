@@ -49,6 +49,7 @@ pub fn run() {
             commands::quit_app,
             commands::check_for_updates,
             commands::get_runtime_info,
+            commands::get_sidecar_log,
         ])
         .setup(|app| {
             // 工作目录：未配置时用家目录兜底（首次运行的目录选择交给设置页的
@@ -150,16 +151,39 @@ fn boot_sequence(app: tauri::AppHandle) {
     let emit = {
         let app = app.clone();
         move |msg: &str| {
+            // 启动阶段（更新检查、残留清理）发生在 sidecar 日志挂上文件之前，
+            // 单独追加一条，保证日志能完整还原整条启动链路。
+            sidecar::append_log(msg);
             let _ = app.emit("boot-progress", msg.to_string());
         }
     };
     let fail = {
         let app = app.clone();
         move |msg: &str| {
+            // 失败时附上 sidecar 日志末尾 20 行：端口冲突（EADDRINUSE）、插件加载失败
+            // 这类原因只有日志里看得到，设置页直接展示，省去用户翻日志文件。
+            let tail = {
+                let state = app.state::<AppState>();
+                let sm = state.sidecar.lock().unwrap();
+                sm.tail_log(20)
+            };
+            let mut full = msg.to_string();
+            if !tail.is_empty() {
+                full.push_str("\n\n最近日志：\n");
+                full.push_str(&tail.join("\n"));
+            }
+            sidecar::append_log(&format!("启动失败：{msg}"));
             eprintln!("[boot] {msg}");
-            let _ = app.emit("boot-error", msg.to_string());
+            let _ = app.emit("boot-error", full);
         }
     };
+
+    // 0. 回收上一次运行残留的 sidecar（应用被强杀/覆盖安装时 RunEvent::Exit 不触发，
+    //    子进程会成为孤儿占着端口，导致本次启动 EADDRINUSE 失败）。
+    //    必须在选端口之前做。
+    if let Some(msg) = sidecar::cleanup_stale_sidecar() {
+        emit(&msg);
+    }
 
     let state = app.state::<AppState>();
     let cfg = state.config.lock().unwrap().clone();
@@ -188,12 +212,16 @@ fn boot_sequence(app: tauri::AppHandle) {
     // 2. 启动 sidecar
     emit("正在启动 DSH 服务…");
     let port = port::find_free_port(cfg.port);
-    {
+    // 先释放 sidecar 锁再报错：fail() 需要再取同一把锁读日志尾部，持锁调用会死锁。
+    let start_result = {
         let mut sm = state.sidecar.lock().unwrap();
-        if let Err(e) = sm.start(&workspace, data_dir.as_deref(), port, Some(&dsh_root)) {
-            fail(&format!("DSH 服务启动失败：{e}（可在设置页点击「重启服务」重试）"));
-            return;
-        }
+        sm.start(&workspace, data_dir.as_deref(), port, Some(&dsh_root))
+    };
+    if let Err(e) = start_result {
+        fail(&format!(
+            "DSH 服务启动失败：{e}（可在设置页点击「重启服务」重试）"
+        ));
+        return;
     }
 
     // 3. 等待就绪（首次初始化 profile 实测 20-30s，慢磁盘更久 → 120s）
